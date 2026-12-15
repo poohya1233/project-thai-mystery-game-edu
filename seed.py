@@ -7,7 +7,10 @@ from database.connection import SessionLocal, engine
 from models.game.chapter import Chapter
 from models.game.question import Question
 from models.game.stage import Stage
-
+from models.role import Role
+from models.user import User
+from models.player_profile import PlayerProfile
+from services.security_service import hash_password
 
 SEED_CHAPTERS = [
     {
@@ -303,5 +306,59 @@ def main() -> None:
     print("Seed completed:", summary)
 
 
+def get_password_hash(password: str) -> str:
+    # ใช้ฟังก์ชัน hash รหัสผ่านเดียวกับที่ระบบ auth เดิมใช้อยู่ (เช่น pwd_context.hash(password))
+    # ตัวอย่างนี้ใช้ passlib ถ้ามี หรือ fallback เป็น sha256
+    try:
+        from passlib.context import CryptContext
+        pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+        return pwd_context.hash(password)
+    except Exception:
+        import hashlib
+        return hashlib.sha256(password.encode()).hexdigest()
+
+
+def seed_roles_and_admin(db: Session):
+    default_roles = [
+        {"id": 1, "name": "user", "description": "ผู้เล่นทั่วไป"},
+        {"id": 2, "name": "admin", "description": "ผู้ดูแลระบบ"},
+    ]
+
+    for r in default_roles:
+        existing_role = db.query(Role).filter(Role.id == r["id"]).first()
+        if not existing_role:
+            db.add(Role(id=r["id"], name=r["name"], description=r["description"]))
+
+    db.commit()
+
+    admin_username = "admin"
+    existing_admin = db.query(User).filter(User.username == admin_username).first()
+    if not existing_admin:
+        admin_user = User(
+            username=admin_username,
+            email="admin@arkkhara.fun",
+            password_hash=hash_password("Admin1234!"),
+            is_active=True,
+            role_id=2,
+        )
+        db.add(admin_user)
+        db.commit()
+        db.refresh(admin_user)
+
+        # ถ้าโมเดล User ของคุณสร้าง PlayerProfile คู่กันเสมอ สามารถสร้างเผื่อไว้ได้
+        try:
+            existing_profile = db.query(PlayerProfile).filter(PlayerProfile.user_id == admin_user.id).first()
+            if not existing_profile:
+                db.add(PlayerProfile(user_id=admin_user.id))
+                db.commit()
+        except Exception:
+            db.rollback()
+
+
 if __name__ == "__main__":
-    main()
+    db = SessionLocal()
+    try:
+        seed_roles_and_admin(db)
+        print("Seed roles and admin completed.")
+    finally:
+        db.close()

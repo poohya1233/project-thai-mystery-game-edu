@@ -15,6 +15,7 @@ from schemas.player import PlayerProfileOut
 from services.energy_service import get_bangkok_today, sync_daily_energy
 from services.game_service import get_or_create_stage_progress
 from services.streak_service import update_daily_streak
+from services.leaderboard_service import recalculate_leaderboard
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
