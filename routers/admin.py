@@ -661,7 +661,7 @@ ADMIN_HTML_TEMPLATE = """<!DOCTYPE html>
 
   <div class="container">
     <div class="banner-story">
-      #<strong>โครงสร้างหลักของเกม:</strong> 5 บท (1. พยางค์และคำ / 2. มาตราตัวสะกด / 3. การผันอักษร / 4. ชนิดคำ / 5. ประโยค) บทละ 5–10 ด่าน พร้อมฉากแอนิเมชัน 3 มิติก่อนเข้าบท และระบบ Gamification (ระบบเติมไฟรายวัน และพลังงานชีวิต)
+      #สวัสดี
     </div>
 
     <div class="tabs">
