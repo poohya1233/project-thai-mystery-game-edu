@@ -4,9 +4,10 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import text
 from sqlalchemy.orm import Session, joinedload
 
-from database.connection import get_db
+from database.connection import engine, get_db
 from models.game.chapter import Chapter
 from models.game.question import Question
 from models.game.stage import Stage
@@ -16,8 +17,15 @@ from services.security_service import hash_password, verify_password
 
 router = APIRouter(prefix="/admin", tags=["Admin Panel"])
 
-# เก็บ session token ของ admin ใน memory (รีสตาร์ท server ต้อง login ใหม่)
 ACTIVE_ADMIN_TOKENS: dict[str, int] = {}
+_SCHEMA_CHECKED = False
+
+VALID_QUESTION_TYPES = {
+    "multiple_choice",  # เลือกตัวเลือก (ปรนัย)
+    "fill_blank",       # เติมคำในช่องว่าง
+    "word_order",       # เรียงพยางค์ / เรียงคำเป็นประโยค
+    "typing",           # สะกดคำ / พิมพ์ตอบ
+}
 
 DEFAULT_CHAPTERS = [
     (1, "บทที่ 1 พยางค์และคำ", "ร่วมเดินทางเริ่มต้นกับพญานาคน้อยในอาณาจักรไทยอักขรานคร เรียนรู้โครงสร้างพยางค์และคำ"),
@@ -37,6 +45,7 @@ class AdminLoginRequest(BaseModel):
 class QuestionAdminPayload(BaseModel):
     stage_id: int
     order_index: int = 1
+    question_type: str = "multiple_choice"
     prompt: str
     choices: list[str]
     correct_answer: str
@@ -76,8 +85,19 @@ class UserUpdateRequest(BaseModel):
     new_password: Optional[str] = None
 
 
-# --- Helper ---
-def ensure_default_roles_and_chapters(db: Session) -> None:
+# --- Database Migration & Seed Helper ---
+def ensure_admin_schema_and_defaults(db: Session) -> None:
+    global _SCHEMA_CHECKED
+    if not _SCHEMA_CHECKED:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE questions ADD COLUMN IF NOT EXISTS "
+                    "question_type VARCHAR(30) NOT NULL DEFAULT 'multiple_choice'"
+                )
+            )
+        _SCHEMA_CHECKED = True
+
     if db.query(Role).count() == 0:
         db.add_all(
             [
@@ -87,9 +107,7 @@ def ensure_default_roles_and_chapters(db: Session) -> None:
         )
         db.commit()
 
-    existing_nums = {
-        row[0] for row in db.query(Chapter.chapter_number).all()
-    }
+    existing_nums = {row[0] for row in db.query(Chapter.chapter_number).all()}
     added = False
     for chap_num, title, desc in DEFAULT_CHAPTERS:
         if chap_num not in existing_nums:
@@ -106,6 +124,12 @@ def ensure_default_roles_and_chapters(db: Session) -> None:
             added = True
     if added:
         db.commit()
+
+
+def get_question_type_map(db: Session) -> dict[int, str]:
+    ensure_admin_schema_and_defaults(db)
+    rows = db.execute(text("SELECT id, question_type FROM questions")).fetchall()
+    return {row[0]: (row[1] or "multiple_choice") for row in rows}
 
 
 def get_current_admin(
@@ -149,7 +173,7 @@ def admin_ui_page():
 # --- 2. Auth สำหรับ Admin ---
 @router.post("/api/login")
 def admin_login(payload: AdminLoginRequest, db: Session = Depends(get_db)):
-    ensure_default_roles_and_chapters(db)
+    ensure_admin_schema_and_defaults(db)
     user = (
         db.query(User)
         .options(joinedload(User.role))
@@ -179,7 +203,7 @@ def admin_logout(authorization: Optional[str] = Header(None)):
 # --- 3. จัดการบทเรียนและด่าน (5 บท / บทละ 5-10 ด่าน) ---
 @router.get("/api/chapters")
 def list_chapters(db: Session = Depends(get_db), _: User = Depends(get_current_admin)):
-    ensure_default_roles_and_chapters(db)
+    ensure_admin_schema_and_defaults(db)
     chapters = (
         db.query(Chapter)
         .options(joinedload(Chapter.stages))
@@ -229,7 +253,7 @@ def list_stages(
     db: Session = Depends(get_db),
     _: User = Depends(get_current_admin),
 ):
-    ensure_default_roles_and_chapters(db)
+    ensure_admin_schema_and_defaults(db)
     query = (
         db.query(Stage)
         .options(joinedload(Stage.chapter), joinedload(Stage.questions))
@@ -276,7 +300,7 @@ def create_stage(
         .first()
     )
     if duplicate:
-        raise HTTPException(status_code=400, detail="ด่านที่ซ้ำกันในบทนี้มีอยู่แล้ว")
+        raise HTTPException(status_code=400, detail="หมายเลขด่านซ้ำกันในบทนี้")
 
     stage = Stage(
         chapter_id=payload.chapter_id,
@@ -335,15 +359,48 @@ def delete_stage(stage_id: int, db: Session = Depends(get_db), _: User = Depends
     return {"message": "ลบด่านสำเร็จ"}
 
 
-# --- 4. จัดการข้อคำถาม (Questions CRUD) ---
+# --- 4. จัดการข้อคำถาม 4 ประเภทสไตล์ Duolingo ---
+def validate_question_payload(payload: QuestionAdminPayload) -> tuple[str, list[str], str]:
+    q_type = (payload.question_type or "multiple_choice").strip()
+    if q_type not in VALID_QUESTION_TYPES:
+        raise HTTPException(status_code=400, detail="ประเภทคำถามไม่ถูกต้อง")
+
+    cleaned_choices = [c.strip() for c in payload.choices if c and c.strip()]
+    correct = payload.correct_answer.strip()
+
+    if not payload.prompt or not payload.prompt.strip():
+        raise HTTPException(status_code=400, detail="กรุณาระบุโจทย์คำถาม")
+
+    if q_type in ("multiple_choice", "fill_blank"):
+        if len(cleaned_choices) < 2:
+            raise HTTPException(status_code=400, detail="ต้องมีตัวเลือกอย่างน้อย 2 ตัวเลือก")
+        if not correct or correct not in cleaned_choices:
+            raise HTTPException(status_code=400, detail="คำตอบที่ถูกต้องต้องตรงกับตัวเลือกใดตัวเลือกหนึ่ง")
+    elif q_type == "word_order":
+        if len(cleaned_choices) < 2:
+            raise HTTPException(status_code=400, detail="โจทย์เรียงคำ/พยางค์ ต้องมีชิ้นคำอย่างน้อย 2 ชิ้น")
+        if not correct:
+            correct = " | ".join(cleaned_choices)
+    elif q_type == "typing":
+        if not correct:
+            raise HTTPException(status_code=400, detail="กรุณาระบุคำตอบที่ถูกต้องสำหรับการสะกดคำ/พิมพ์ตอบ")
+        if correct not in cleaned_choices:
+            cleaned_choices.insert(0, correct)
+
+    return q_type, cleaned_choices, correct
+
+
 @router.get("/api/questions")
 def list_questions(
     chapter_id: Optional[int] = None,
     stage_id: Optional[int] = None,
+    question_type: Optional[str] = None,
     q_search: Optional[str] = None,
     db: Session = Depends(get_db),
     _: User = Depends(get_current_admin),
 ):
+    q_type_map = get_question_type_map(db)
+
     query = (
         db.query(Question)
         .join(Stage, Question.stage_id == Stage.id)
@@ -365,24 +422,30 @@ def list_questions(
         query = query.filter(Question.prompt.ilike(kw))
 
     questions = query.all()
-    return [
-        {
-            "id": q.id,
-            "stage_id": q.stage_id,
-            "stage_number": q.stage.stage_number if q.stage else None,
-            "stage_title": q.stage.title if q.stage else f"ด่าน {q.stage_id}",
-            "chapter_id": q.stage.chapter_id if q.stage else None,
-            "chapter_number": q.stage.chapter.chapter_number if (q.stage and q.stage.chapter) else None,
-            "chapter_title": q.stage.chapter.title if (q.stage and q.stage.chapter) else "",
-            "order_index": q.order_index,
-            "prompt": q.prompt,
-            "choices": q.choices or [],
-            "correct_answer": q.correct_answer,
-            "explanation": q.explanation or "",
-            "points": q.points,
-        }
-        for q in questions
-    ]
+    results = []
+    for q in questions:
+        qt = q_type_map.get(q.id, "multiple_choice")
+        if question_type and qt != question_type:
+            continue
+        results.append(
+            {
+                "id": q.id,
+                "stage_id": q.stage_id,
+                "stage_number": q.stage.stage_number if q.stage else None,
+                "stage_title": q.stage.title if q.stage else f"ด่าน {q.stage_id}",
+                "chapter_id": q.stage.chapter_id if q.stage else None,
+                "chapter_number": q.stage.chapter.chapter_number if (q.stage and q.stage.chapter) else None,
+                "chapter_title": q.stage.chapter.title if (q.stage and q.stage.chapter) else "",
+                "order_index": q.order_index,
+                "question_type": qt,
+                "prompt": q.prompt,
+                "choices": q.choices or [],
+                "correct_answer": q.correct_answer,
+                "explanation": q.explanation or "",
+                "points": q.points,
+            }
+        )
+    return results
 
 
 @router.post("/api/questions")
@@ -391,17 +454,12 @@ def create_question(
     db: Session = Depends(get_db),
     _: User = Depends(get_current_admin),
 ):
+    ensure_admin_schema_and_defaults(db)
     stage = db.query(Stage).filter(Stage.id == payload.stage_id).first()
     if not stage:
         raise HTTPException(status_code=404, detail="ไม่พบด่านที่เลือก")
 
-    cleaned_choices = [c.strip() for c in payload.choices if c and c.strip()]
-    if len(cleaned_choices) < 2:
-        raise HTTPException(status_code=400, detail="ต้องมีตัวเลือกอย่างน้อย 2 ตัวเลือก")
-
-    correct = payload.correct_answer.strip()
-    if not correct or correct not in cleaned_choices:
-        raise HTTPException(status_code=400, detail="คำตอบที่ถูกต้องต้องตรงกับตัวเลือกใดตัวเลือกหนึ่ง")
+    q_type, cleaned_choices, correct = validate_question_payload(payload)
 
     new_q = Question(
         stage_id=payload.stage_id,
@@ -415,6 +473,12 @@ def create_question(
     db.add(new_q)
     db.commit()
     db.refresh(new_q)
+
+    db.execute(
+        text("UPDATE questions SET question_type = :qt WHERE id = :qid"),
+        {"qt": q_type, "qid": new_q.id},
+    )
+    db.commit()
     return {"message": "เพิ่มคำถามสำเร็จ", "id": new_q.id}
 
 
@@ -425,6 +489,7 @@ def update_question(
     db: Session = Depends(get_db),
     _: User = Depends(get_current_admin),
 ):
+    ensure_admin_schema_and_defaults(db)
     q = db.query(Question).filter(Question.id == question_id).first()
     if not q:
         raise HTTPException(status_code=404, detail="ไม่พบข้อคำถาม")
@@ -433,13 +498,7 @@ def update_question(
     if not stage:
         raise HTTPException(status_code=404, detail="ไม่พบด่านที่เลือก")
 
-    cleaned_choices = [c.strip() for c in payload.choices if c and c.strip()]
-    if len(cleaned_choices) < 2:
-        raise HTTPException(status_code=400, detail="ต้องมีตัวเลือกอย่างน้อย 2 ตัวเลือก")
-
-    correct = payload.correct_answer.strip()
-    if not correct or correct not in cleaned_choices:
-        raise HTTPException(status_code=400, detail="คำตอบที่ถูกต้องต้องตรงกับตัวเลือกใดตัวเลือกหนึ่ง")
+    q_type, cleaned_choices, correct = validate_question_payload(payload)
 
     q.stage_id = payload.stage_id
     q.order_index = payload.order_index
@@ -448,6 +507,12 @@ def update_question(
     q.correct_answer = correct
     q.explanation = payload.explanation.strip() if payload.explanation else None
     q.points = payload.points
+    db.commit()
+
+    db.execute(
+        text("UPDATE questions SET question_type = :qt WHERE id = :qid"),
+        {"qt": q_type, "qid": question_id},
+    )
     db.commit()
     return {"message": "แก้ไขคำถามสำเร็จ"}
 
@@ -465,7 +530,7 @@ def delete_question(question_id: int, db: Session = Depends(get_db), _: User = D
 # --- 5. จัดการบัญชีผู้ใช้งาน (Users CRUD) ---
 @router.get("/api/users")
 def list_users(db: Session = Depends(get_db), _: User = Depends(get_current_admin)):
-    ensure_default_roles_and_chapters(db)
+    ensure_admin_schema_and_defaults(db)
     users = (
         db.query(User)
         .options(joinedload(User.role), joinedload(User.profile))
@@ -494,7 +559,7 @@ def create_user(
     db: Session = Depends(get_db),
     _: User = Depends(get_current_admin),
 ):
-    ensure_default_roles_and_chapters(db)
+    ensure_admin_schema_and_defaults(db)
     username = payload.username.strip()
     if not username or len(username) < 3:
         raise HTTPException(status_code=400, detail="ชื่อผู้ใช้ต้องมีอย่างน้อย 3 ตัวอักษร")
@@ -594,41 +659,88 @@ ADMIN_HTML_TEMPLATE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>อักขราผจญภัย ไขคำพิชิตหมอก - Admin Panel</title>
 <style>
-  :root { --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8; --primary: #3b82f6; --danger: #ef4444; --success: #22c55e; --warn: #d97706; --border: #334155; }
+  :root {
+    --bg: #0b1120; --card: #162032; --card-sub: #0f172a; --text: #f8fafc;
+    --muted: #94a3b8; --primary: #3b82f6; --accent: #10b981;
+    --danger: #ef4444; --warn: #f59e0b; --border: #283548;
+  }
   * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
   body { margin: 0; background: var(--bg); color: var(--text); }
   .hidden { display: none !important; }
   .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1rem; }
-  .login-box { background: var(--card); padding: 2rem; border-radius: 12px; width: 100%; max-width: 390px; border: 1px solid var(--border); }
+  .login-box { background: var(--card); padding: 2rem; border-radius: 14px; width: 100%; max-width: 390px; border: 1px solid var(--border); }
   .login-box h2 { margin-top: 0; text-align: center; }
-  input, select, textarea { width: 100%; padding: 0.6rem 0.7rem; margin-top: 0.3rem; margin-bottom: 0.9rem; border-radius: 8px; border: 1px solid var(--border); background: #0f172a; color: var(--text); }
-  button { padding: 0.58rem 1rem; border: none; border-radius: 8px; cursor: pointer; font-weight: 600; color: white; background: var(--primary); }
-  button:hover { opacity: 0.92; }
+  input, select, textarea {
+    width: 100%; padding: 0.62rem 0.75rem; margin-top: 0.3rem; margin-bottom: 0.9rem;
+    border-radius: 8px; border: 1px solid var(--border); background: var(--card-sub); color: var(--text);
+  }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--primary); }
+  button {
+    padding: 0.58rem 1rem; border: none; border-radius: 8px; cursor: pointer;
+    font-weight: 600; color: white; background: var(--primary); transition: opacity 0.15s;
+  }
+  button:hover { opacity: 0.9; }
   .btn-danger { background: var(--danger); }
-  .btn-success { background: var(--success); }
-  .btn-warn { background: var(--warn); }
+  .btn-success { background: var(--accent); color: #052e16; }
+  .btn-warn { background: var(--warn); color: #1c1917; }
   .btn-muted { background: #475569; }
   .btn-sm { padding: 0.35rem 0.65rem; font-size: 0.82rem; margin-right: 0.25rem; margin-bottom: 0.2rem; }
-  header { background: var(--card); padding: 1rem 2rem; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
-  .container { max-width: 1240px; margin: 1.5rem auto; padding: 0 1rem; }
+  header {
+    background: var(--card); padding: 1rem 2rem; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;
+  }
+  .container { max-width: 1260px; margin: 1.5rem auto; padding: 0 1rem; }
   .tabs { display: flex; gap: 0.5rem; margin-bottom: 1.25rem; flex-wrap: wrap; }
   .tab-btn { background: var(--card); border: 1px solid var(--border); color: var(--muted); }
   .tab-btn.active { background: var(--primary); color: white; border-color: var(--primary); }
-  .card { background: var(--card); padding: 1.25rem; border-radius: 12px; border: 1px solid var(--border); margin-bottom: 1.5rem; overflow-x: auto; }
-  .banner-story { background: rgba(59, 130, 246, 0.12); border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 10px; padding: 0.9rem 1.1rem; margin-bottom: 1.25rem; font-size: 0.9rem; line-height: 1.55; }
+  .card {
+    background: var(--card); padding: 1.35rem; border-radius: 14px;
+    border: 1px solid var(--border); margin-bottom: 1.5rem; overflow-x: auto;
+  }
+  .type-selector {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 0.65rem; margin-bottom: 1.1rem;
+  }
+  .type-card {
+    background: var(--card-sub); border: 2px solid var(--border); border-radius: 10px;
+    padding: 0.75rem 0.9rem; cursor: pointer; transition: all 0.15s;
+  }
+  .type-card.active { border-color: var(--accent); background: rgba(16, 185, 129, 0.12); }
+  .type-card-title { font-weight: 700; font-size: 0.95rem; margin-bottom: 0.25rem; }
+  .type-card-desc { color: var(--muted); font-size: 0.8rem; line-height: 1.35; }
+  .preview-box {
+    background: var(--card-sub); border: 1px dashed #3b82f6; border-radius: 10px;
+    padding: 0.9rem 1rem; margin-bottom: 1rem;
+  }
+  .word-chips { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-top: 0.45rem; }
+  .chip {
+    background: #1e293b; border: 1px solid #475569; padding: 0.3rem 0.65rem;
+    border-radius: 8px; font-size: 0.88rem; display: inline-flex; align-items: center; gap: 0.4rem;
+  }
+  .chip button {
+    background: transparent; color: #f87171; padding: 0; font-size: 0.95rem; line-height: 1;
+  }
   table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
   th, td { text-align: left; padding: 0.65rem; border-bottom: 1px solid var(--border); vertical-align: top; }
   th { color: var(--muted); }
   .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0.85rem; }
   .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.85rem; }
   .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem; }
-  .badge { padding: 0.2rem 0.55rem; border-radius: 99px; font-size: 0.76rem; font-weight: 600; display: inline-block; }
+  .badge { padding: 0.22rem 0.55rem; border-radius: 99px; font-size: 0.75rem; font-weight: 600; display: inline-block; }
+  .badge-mc { background: #1d4ed8; }
+  .badge-fb { background: #047857; }
+  .badge-wo { background: #7c3aed; }
+  .badge-tp { background: #b45309; }
   .badge-admin { background: #7c3aed; }
   .badge-user { background: #334155; }
   .badge-active { background: #15803d; }
   .badge-ban { background: #b91c1c; }
   .error-msg { color: #f87171; font-size: 0.9rem; margin-bottom: 0.75rem; text-align: center; }
-  .toast { position: fixed; bottom: 1rem; right: 1rem; background: #16a34a; color: white; padding: 0.7rem 1.1rem; border-radius: 8px; font-weight: 600; z-index: 999; box-shadow: 0 10px 25px rgba(0,0,0,0.4); }
+  .toast {
+    position: fixed; bottom: 1rem; right: 1rem; background: #16a34a; color: white;
+    padding: 0.75rem 1.15rem; border-radius: 8px; font-weight: 600; z-index: 999;
+    box-shadow: 0 10px 25px rgba(0,0,0,0.45);
+  }
   .toast.err { background: #dc2626; }
 </style>
 </head>
@@ -651,7 +763,7 @@ ADMIN_HTML_TEMPLATE = """<!DOCTYPE html>
   <header>
     <div>
       <strong>อักขราผจญภัย ไขคำพิชิตหมอก</strong>
-      <span style="color:var(--muted);font-size:0.88rem;"> | ระบบจัดการบทเรียน ด่าน คำถาม และบัญชีผู้ใช้</span>
+      <span style="color:var(--muted);font-size:0.88rem;"> | ระบบจัดการคำถามสไตล์ Duolingo, บท/ด่าน และบัญชีผู้ใช้</span>
     </div>
     <div>
       <span id="admin-name" style="margin-right:1rem;color:var(--muted);"></span>
@@ -660,12 +772,8 @@ ADMIN_HTML_TEMPLATE = """<!DOCTYPE html>
   </header>
 
   <div class="container">
-    <div class="banner-story">
-      #สวัสดี
-    </div>
-
     <div class="tabs">
-      <button id="tab-questions" class="tab-btn active" onclick="switchTab('questions')">จัดการข้อคำถาม</button>
+      <button id="tab-questions" class="tab-btn active" onclick="switchTab('questions')">จัดการข้อคำถาม (4 รูปแบบ)</button>
       <button id="tab-curriculum" class="tab-btn" onclick="switchTab('curriculum')">จัดการบทและด่าน (5 บท / 5–10 ด่าน)</button>
       <button id="tab-users" class="tab-btn" onclick="switchTab('users')">จัดการบัญชีผู้ใช้ (Users)</button>
     </div>
@@ -675,6 +783,27 @@ ADMIN_HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="card">
         <h3 id="q-form-title" style="margin-top:0;">เพิ่มข้อคำถามใหม่</h3>
         <input type="hidden" id="q-id">
+        <input type="hidden" id="q-type" value="multiple_choice">
+
+        <label style="font-weight:700;">1. เลือกรูปแบบคำถาม (ตัด ฟัง / พูด / แปลความหมาย ออกแล้ว)</label>
+        <div class="type-selector" style="margin-top:0.4rem;">
+          <div id="type-card-multiple_choice" class="type-card active" onclick="selectQuestionType('multiple_choice')">
+            <div class="type-card-title">1) เลือกตัวเลือก (Multiple Choice)</div>
+            <div class="type-card-desc">ถาม-ตอบปรนัย เลือก 1 ข้อที่ถูกต้อง เช่น มาตราตัวสะกด ชนิดคำ</div>
+          </div>
+          <div id="type-card-fill_blank" class="type-card" onclick="selectQuestionType('fill_blank')">
+            <div class="type-card-title">2) เติมคำในช่องว่าง (Fill in the Blank)</div>
+            <div class="type-card-desc">ใส่ ___ ในประโยค แล้วเลือกคำจากตัวเลือกมาเติมให้สมบูรณ์</div>
+          </div>
+          <div id="type-card-word_order" class="type-card" onclick="selectQuestionType('word_order')">
+            <div class="type-card-title">3) เรียงคำ / เรียงพยางค์ (Word Order)</div>
+            <div class="type-card-desc">แยกชิ้นคำหรือพยางค์เป็นการ์ด ให้ผู้เล่นกดเรียงลำดับให้ถูกต้อง</div>
+          </div>
+          <div id="type-card-typing" class="type-card" onclick="selectQuestionType('typing')">
+            <div class="type-card-title">4) สะกดคำ / พิมพ์ตอบ (Typing)</div>
+            <div class="type-card-desc">ผู้เล่นพิมพ์คำสะกดหรือคำผันวรรณยุกต์ตรง ๆ พร้อมรองรับคำตอบสำรอง</div>
+          </div>
+        </div>
 
         <div class="grid-4">
           <div>
@@ -695,47 +824,110 @@ ADMIN_HTML_TEMPLATE = """<!DOCTYPE html>
           </div>
         </div>
 
-        <label>โจทย์คำถาม (prompt)</label>
-        <input type="text" id="q-prompt" placeholder="เช่น คำใดอยู่ในมาตรา แม่ กก">
+        <!-- โซนฟอร์มสำหรับ Multiple Choice และ Fill in the Blank -->
+        <div id="fields-choice-based">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;">
+            <label id="prompt-label-choice">โจทย์คำถาม</label>
+            <button id="btn-insert-blank" type="button" class="btn-sm btn-muted hidden" onclick="insertBlankToken()">+ แทรกช่องว่าง ___</button>
+          </div>
+          <input type="text" id="q-prompt-choice" oninput="renderLivePreview()" placeholder="เช่น คำใดสะกดด้วยมาตรา แม่ กก">
 
-        <div class="grid-4">
-          <div>
-            <label>ตัวเลือกที่ 1</label>
-            <input type="text" id="choice-1" oninput="syncCorrectDropdown()" placeholder="ตัวเลือก 1">
+          <div class="grid-4">
+            <div>
+              <label>ตัวเลือกที่ 1</label>
+              <input type="text" id="choice-1" oninput="syncCorrectDropdown(); renderLivePreview();" placeholder="ตัวเลือก 1">
+            </div>
+            <div>
+              <label>ตัวเลือกที่ 2</label>
+              <input type="text" id="choice-2" oninput="syncCorrectDropdown(); renderLivePreview();" placeholder="ตัวเลือก 2">
+            </div>
+            <div>
+              <label>ตัวเลือกที่ 3</label>
+              <input type="text" id="choice-3" oninput="syncCorrectDropdown(); renderLivePreview();" placeholder="ตัวเลือก 3">
+            </div>
+            <div>
+              <label>ตัวเลือกที่ 4</label>
+              <input type="text" id="choice-4" oninput="syncCorrectDropdown(); renderLivePreview();" placeholder="ตัวเลือก 4">
+            </div>
           </div>
-          <div>
-            <label>ตัวเลือกที่ 2</label>
-            <input type="text" id="choice-2" oninput="syncCorrectDropdown()" placeholder="ตัวเลือก 2">
-          </div>
-          <div>
-            <label>ตัวเลือกที่ 3</label>
-            <input type="text" id="choice-3" oninput="syncCorrectDropdown()" placeholder="ตัวเลือก 3">
-          </div>
-          <div>
-            <label>ตัวเลือกที่ 4</label>
-            <input type="text" id="choice-4" oninput="syncCorrectDropdown()" placeholder="ตัวเลือก 4">
+
+          <div class="grid-2">
+            <div>
+              <label>คำตอบที่ถูกต้อง *</label>
+              <select id="q-correct-select" onchange="renderLivePreview()"></select>
+            </div>
+            <div>
+              <label>คำอธิบายเฉลย (ไม่บังคับ)</label>
+              <input type="text" id="q-explanation-choice" placeholder="เช่น สุนัข มี ข อยู่ในมาตราแม่ กก">
+            </div>
           </div>
         </div>
 
-        <div class="grid-2">
-          <div>
-            <label>เลือกคำตอบที่ถูกต้อง (จากตัวเลือกที่กรอก)</label>
-            <select id="q-correct-select" onchange="onSelectCorrectChoice()"></select>
-            <input type="text" id="q-correct-manual" placeholder="หรือพิมพ์คำตอบที่ถูกต้องให้ตรงกับตัวเลือก">
+        <!-- โซนฟอร์มสำหรับ Word Order (เรียงคำ / พยางค์) -->
+        <div id="fields-word-order" class="hidden">
+          <label>คำสั่ง / โจทย์เรียงคำหรือพยางค์</label>
+          <input type="text" id="q-prompt-wo" oninput="renderLivePreview()" placeholder="เช่น เรียงคำต่อไปนี้ให้เป็นประโยคที่สมบูรณ์">
+
+          <label>พิมพ์ประโยคหรือคำที่เรียงถูกต้อง (ระบบจะแยกชิ้นคำให้อัตโนมัติเมื่อเว้นวรรค หรือคั่นด้วย |)</label>
+          <div style="display:flex;gap:0.5rem;align-items:flex-start;">
+            <input type="text" id="wo-sentence-input" placeholder="เช่น น้อง | อ่าน | หนังสือ | ใน | ห้องสมุด หรือ น้อง อ่าน หนังสือ">
+            <button type="button" class="btn-warn" style="margin-top:0.3rem;white-space:nowrap;" onclick="splitWordTiles()">แยกชิ้นคำ</button>
           </div>
-          <div>
-            <label>คำอธิบายเฉลย (explanation — ไม่บังคับ)</label>
-            <input type="text" id="q-explanation" placeholder="อธิบายเหตุผลของคำตอบเพื่อใช้สอนผู้เล่น">
+
+          <label>ชิ้นคำ / การ์ดที่จะสุ่มให้ผู้เล่นกดเรียง (ปรับลำดับหรือเพิ่ม/ลบทีละชิ้นได้)</label>
+          <div style="display:flex;gap:0.5rem;">
+            <input type="text" id="wo-add-tile" placeholder="เพิ่มชิ้นคำทีละชิ้น เช่น พญานาคน้อย" onkeydown="if(event.key==='Enter'){event.preventDefault();addSingleTile();}">
+            <button type="button" style="margin-top:0.3rem;white-space:nowrap;" onclick="addSingleTile()">+ เพิ่มชิ้น</button>
+          </div>
+          <div id="wo-tiles-container" class="word-chips" style="margin-bottom:0.9rem;"></div>
+
+          <div class="grid-2">
+            <div>
+              <label>ลำดับเฉลยที่ถูกต้อง (ระบบสร้างจากลำดับชิ้นคำด้านบนให้อัตโนมัติ)</label>
+              <input type="text" id="wo-correct-answer" oninput="renderLivePreview()" placeholder="เช่น น้อง | อ่าน | หนังสือ">
+            </div>
+            <div>
+              <label>คำอธิบายเฉลย (ไม่บังคับ)</label>
+              <input type="text" id="q-explanation-wo" placeholder="อธิบายโครงสร้างประโยค ประธาน + กริยา + กรรม">
+            </div>
           </div>
         </div>
 
-        <button class="btn-success" onclick="saveQuestion()">บันทึกคำถาม</button>
+        <!-- โซนฟอร์มสำหรับ Typing (สะกดคำ / พิมพ์ตอบ) -->
+        <div id="fields-typing" class="hidden">
+          <label>โจทย์สะกดคำ / ผันวรรณยุกต์ / พิมพ์ตอบ</label>
+          <input type="text" id="q-prompt-typing" oninput="renderLivePreview()" placeholder="เช่น จงพิมพ์คำอ่านหรือคำสะกดที่ถูกต้องของคำว่า 'อัศจรรย์'">
+
+          <div class="grid-3">
+            <div>
+              <label>คำตอบหลักที่ถูกต้อง *</label>
+              <input type="text" id="typing-main-answer" oninput="renderLivePreview()" placeholder="เช่น อัศจรรย์">
+            </div>
+            <div>
+              <label>คำตอบสำรองที่ยอมรับได้ (คั่นด้วย , ถ้ามี)</label>
+              <input type="text" id="typing-alt-answers" oninput="renderLivePreview()" placeholder="เช่น อัด-สะ-จัน, อัศจรรย์">
+            </div>
+            <div>
+              <label>คำอธิบายเฉลย (ไม่บังคับ)</label>
+              <input type="text" id="q-explanation-typing" placeholder="อธิบายหลักการสะกดหรือการผันอักษร">
+            </div>
+          </div>
+        </div>
+
+        <!-- ตัวอย่างหน้าตาโจทย์ในเกม -->
+        <div class="preview-box">
+          <div style="font-size:0.8rem;color:#60a5fa;font-weight:700;margin-bottom:0.35rem;">ตัวอย่างการแสดงผลในเกม (Live Preview)</div>
+          <div id="live-preview-content" style="font-size:0.93rem;"></div>
+        </div>
+
+        <button class="btn-success" onclick="saveQuestion()">บันทึกคำถามลงฐานข้อมูล</button>
         <button id="q-cancel-btn" class="btn-muted hidden" onclick="resetQForm()">ยกเลิกการแก้ไข</button>
       </div>
 
+      <!-- ตารางแสดงรายการคำถาม -->
       <div class="card">
         <h3 style="margin-top:0;">รายการข้อคำถามทั้งหมด</h3>
-        <div class="grid-3" style="margin-bottom:0.75rem;">
+        <div class="grid-4" style="margin-bottom:0.75rem;">
           <div>
             <label>กรองตามบท</label>
             <select id="filter-chapter" onchange="onFilterChapterChange()"></select>
@@ -743,6 +935,16 @@ ADMIN_HTML_TEMPLATE = """<!DOCTYPE html>
           <div>
             <label>กรองตามด่าน</label>
             <select id="filter-stage" onchange="loadQuestions()"></select>
+          </div>
+          <div>
+            <label>กรองตามรูปแบบโจทย์</label>
+            <select id="filter-type" onchange="loadQuestions()">
+              <option value="">-- ทุกรูปแบบ (4 แบบ) --</option>
+              <option value="multiple_choice">เลือกตัวเลือก (Multiple Choice)</option>
+              <option value="fill_blank">เติมคำในช่องว่าง (Fill Blank)</option>
+              <option value="word_order">เรียงคำ/พยางค์ (Word Order)</option>
+              <option value="typing">สะกดคำ/พิมพ์ตอบ (Typing)</option>
+            </select>
           </div>
           <div>
             <label>ค้นหาโจทย์คำถาม</label>
@@ -755,9 +957,9 @@ ADMIN_HTML_TEMPLATE = """<!DOCTYPE html>
             <tr>
               <th>ID</th>
               <th>บท / ด่าน</th>
-              <th>ข้อที่</th>
+              <th>รูปแบบ</th>
               <th>โจทย์คำถาม</th>
-              <th>ตัวเลือก</th>
+              <th>ตัวเลือก / ชิ้นคำ</th>
               <th>เฉลย</th>
               <th>คะแนน</th>
               <th>จัดการ</th>
@@ -931,6 +1133,14 @@ let token = localStorage.getItem("admin_token") || "";
 let chaptersCache = [];
 let stagesCache = [];
 let questionsCache = [];
+let wordTiles = [];
+
+const TYPE_META = {
+  multiple_choice: { label: "เลือกตัวเลือก", badge: "badge-mc" },
+  fill_blank: { label: "เติมคำในช่องว่าง", badge: "badge-fb" },
+  word_order: { label: "เรียงคำ/พยางค์", badge: "badge-wo" },
+  typing: { label: "สะกดคำ/พิมพ์ตอบ", badge: "badge-tp" },
+};
 
 function authHeaders() {
   return { "Content-Type": "application/json", "Authorization": "Bearer " + token };
@@ -942,6 +1152,14 @@ function showToast(msg, isErr = false) {
   el.textContent = msg;
   document.body.appendChild(el);
   setTimeout(() => el.remove(), 2800);
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 async function login() {
@@ -978,6 +1196,7 @@ async function initDashboard() {
   document.getElementById("login-view").classList.add("hidden");
   document.getElementById("dashboard-view").classList.remove("hidden");
   document.getElementById("admin-name").textContent = "Admin: " + (localStorage.getItem("admin_user") || "");
+  selectQuestionType("multiple_choice");
   await loadChaptersAndStages();
   await loadQuestions();
   await loadUsers();
@@ -991,6 +1210,120 @@ function switchTab(tab) {
   document.getElementById("tab-questions").classList.toggle("active", tab === "questions");
   document.getElementById("tab-curriculum").classList.toggle("active", tab === "curriculum");
   document.getElementById("tab-users").classList.toggle("active", tab === "users");
+}
+
+function selectQuestionType(type) {
+  document.getElementById("q-type").value = type;
+  Object.keys(TYPE_META).forEach(k => {
+    const card = document.getElementById("type-card-" + k);
+    if (card) card.classList.toggle("active", k === type);
+  });
+
+  const isChoiceBased = type === "multiple_choice" || type === "fill_blank";
+  document.getElementById("fields-choice-based").classList.toggle("hidden", !isChoiceBased);
+  document.getElementById("fields-word-order").classList.toggle("hidden", type !== "word_order");
+  document.getElementById("fields-typing").classList.toggle("hidden", type !== "typing");
+
+  if (type === "fill_blank") {
+    document.getElementById("prompt-label-choice").textContent = "ประโยคเติมคำในช่องว่าง (ใช้ ___ แทนช่องว่าง)";
+    document.getElementById("q-prompt-choice").placeholder = "เช่น พญานาคน้อยมอบ ___ วิเศษให้แก่นักเรียน";
+    document.getElementById("btn-insert-blank").classList.remove("hidden");
+  } else if (type === "multiple_choice") {
+    document.getElementById("prompt-label-choice").textContent = "โจทย์คำถามปรนัย";
+    document.getElementById("q-prompt-choice").placeholder = "เช่น คำใดสะกดด้วยมาตรา แม่ กก";
+    document.getElementById("btn-insert-blank").classList.add("hidden");
+  }
+  renderLivePreview();
+}
+
+function insertBlankToken() {
+  const input = document.getElementById("q-prompt-choice");
+  const pos = input.selectionStart || input.value.length;
+  const val = input.value;
+  input.value = val.slice(0, pos) + " ___ " + val.slice(pos);
+  input.focus();
+  renderLivePreview();
+}
+
+function getChoiceInputs() {
+  return [1, 2, 3, 4].map(i => document.getElementById(`choice-${i}`).value.trim()).filter(Boolean);
+}
+
+function syncCorrectDropdown(preferred = "") {
+  const choices = getChoiceInputs();
+  const sel = document.getElementById("q-correct-select");
+  const current = preferred || sel.value;
+  sel.innerHTML = `<option value="">-- เลือกคำตอบที่ถูกต้อง --</option>` +
+    choices.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
+  if (current && choices.includes(current)) {
+    sel.value = current;
+  }
+}
+
+function splitWordTiles() {
+  const raw = document.getElementById("wo-sentence-input").value.trim();
+  if (!raw) return;
+  const parts = raw.includes("|") ? raw.split("|") : raw.split(/\\s+/);
+  wordTiles = parts.map(s => s.trim()).filter(Boolean);
+  renderWordTiles();
+}
+
+function addSingleTile() {
+  const inp = document.getElementById("wo-add-tile");
+  const val = inp.value.trim();
+  if (!val) return;
+  wordTiles.push(val);
+  inp.value = "";
+  renderWordTiles();
+}
+
+function removeWordTile(idx) {
+  wordTiles.splice(idx, 1);
+  renderWordTiles();
+}
+
+function renderWordTiles() {
+  const box = document.getElementById("wo-tiles-container");
+  box.innerHTML = wordTiles.map((t, idx) => `
+    <span class="chip">${idx + 1}. ${escapeHtml(t)} <button type="button" onclick="removeWordTile(${idx})">×</button></span>
+  `).join("");
+  document.getElementById("wo-correct-answer").value = wordTiles.join(" | ");
+  renderLivePreview();
+}
+
+function renderLivePreview() {
+  const type = document.getElementById("q-type").value;
+  const box = document.getElementById("live-preview-content");
+
+  if (type === "multiple_choice" || type === "fill_blank") {
+    const prompt = document.getElementById("q-prompt-choice").value.trim() || "(ยังไม่ได้กรอกโจทย์)";
+    const choices = getChoiceInputs();
+    const correct = document.getElementById("q-correct-select").value;
+    box.innerHTML = `
+      <div style="margin-bottom:0.45rem;"><strong>โจทย์:</strong> ${escapeHtml(prompt)}</div>
+      <div class="word-chips">
+        ${choices.map(c => `<span class="chip" style="${c === correct ? 'border-color:#10b981;color:#34d399;font-weight:700;' : ''}">${escapeHtml(c)}${c === correct ? ' ✓' : ''}</span>`).join("") || '<span style="color:var(--muted)">ยังไม่มีตัวเลือก</span>'}
+      </div>
+    `;
+  } else if (type === "word_order") {
+    const prompt = document.getElementById("q-prompt-wo").value.trim() || "เรียงคำ/พยางค์ต่อไปนี้ให้ถูกต้อง";
+    const ans = document.getElementById("wo-correct-answer").value.trim();
+    box.innerHTML = `
+      <div style="margin-bottom:0.45rem;"><strong>คำสั่ง:</strong> ${escapeHtml(prompt)}</div>
+      <div class="word-chips">
+        ${wordTiles.map(t => `<span class="chip">${escapeHtml(t)}</span>`).join("") || '<span style="color:var(--muted)">ยังไม่มีชิ้นคำ</span>'}
+      </div>
+      <div style="margin-top:0.45rem;color:#34d399;font-size:0.85rem;"><strong>ลำดับที่ถูกต้อง:</strong> ${escapeHtml(ans || "-")}</div>
+    `;
+  } else if (type === "typing") {
+    const prompt = document.getElementById("q-prompt-typing").value.trim() || "(ยังไม่ได้กรอกโจทย์)";
+    const mainAns = document.getElementById("typing-main-answer").value.trim() || "-";
+    const altAns = document.getElementById("typing-alt-answers").value.trim();
+    box.innerHTML = `
+      <div style="margin-bottom:0.4rem;"><strong>โจทย์:</strong> ${escapeHtml(prompt)}</div>
+      <div style="color:#34d399;font-size:0.86rem;"><strong>คำตอบที่ตรวจผ่าน:</strong> ${escapeHtml(mainAns)}${altAns ? ` (สำรอง: ${escapeHtml(altAns)})` : ""}</div>
+    `;
+  }
 }
 
 async function loadChaptersAndStages() {
@@ -1011,7 +1344,7 @@ async function loadChaptersAndStages() {
 }
 
 function populateChapterSelects() {
-  const chapOpts = chaptersCache.map(c => `<option value="${c.id}">บทที่ ${c.chapter_number}: ${c.title}</option>`).join("");
+  const chapOpts = chaptersCache.map(c => `<option value="${c.id}">บทที่ ${c.chapter_number}: ${escapeHtml(c.title)}</option>`).join("");
   document.getElementById("q-chapter").innerHTML = chapOpts;
   document.getElementById("st-chapter").innerHTML = chapOpts;
   document.getElementById("filter-chapter").innerHTML = `<option value="">-- ทุกบท (1–5) --</option>` + chapOpts;
@@ -1022,10 +1355,10 @@ function populateStageSelects(selectedStageId = null) {
   const filteredFormStages = stagesCache.filter(s => s.chapter_id === formChapId);
   const qStageSel = document.getElementById("q-stage");
   if (filteredFormStages.length === 0) {
-    qStageSel.innerHTML = `<option value="">-- ยังไม่มีด่านในบทนี้ --</option>`;
+    qStageSel.innerHTML = `<option value="">-- กรุณาเพิ่มด่านในแท็บจัดการบทและด่านก่อน --</option>`;
   } else {
     qStageSel.innerHTML = filteredFormStages
-      .map(s => `<option value="${s.id}">ด่านที่ ${s.stage_number}: ${s.title}</option>`)
+      .map(s => `<option value="${s.id}">ด่านที่ ${s.stage_number}: ${escapeHtml(s.title)}</option>`)
       .join("");
     if (selectedStageId && filteredFormStages.some(s => s.id === selectedStageId)) {
       qStageSel.value = selectedStageId;
@@ -1038,7 +1371,7 @@ function populateStageSelects(selectedStageId = null) {
     : stagesCache;
   document.getElementById("filter-stage").innerHTML =
     `<option value="">-- ทุกด่าน --</option>` +
-    filterStages.map(s => `<option value="${s.id}">บท ${s.chapter_number} · ด่าน ${s.stage_number}: ${s.title}</option>`).join("");
+    filterStages.map(s => `<option value="${s.id}">บท ${s.chapter_number} · ด่าน ${s.stage_number}: ${escapeHtml(s.title)}</option>`).join("");
 }
 
 function onFormChapterChange() {
@@ -1050,48 +1383,16 @@ function onFilterChapterChange() {
   loadQuestions();
 }
 
-function getChoiceInputs() {
-  return [1, 2, 3, 4].map(i => document.getElementById(`choice-${i}`).value.trim()).filter(Boolean);
-}
-
-function syncCorrectDropdown(preferredAnswer = "") {
-  const choices = getChoiceInputs();
-  const sel = document.getElementById("q-correct-select");
-  const manual = document.getElementById("q-correct-manual");
-  const currentVal = preferredAnswer || manual.value.trim() || sel.value;
-
-  sel.innerHTML = `<option value="">-- เลือกคำตอบที่ถูกต้อง --</option>` +
-    choices.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
-
-  if (currentVal && choices.includes(currentVal)) {
-    sel.value = currentVal;
-    manual.value = currentVal;
-  }
-}
-
-function onSelectCorrectChoice() {
-  const selVal = document.getElementById("q-correct-select").value;
-  if (selVal) {
-    document.getElementById("q-correct-manual").value = selVal;
-  }
-}
-
-function escapeHtml(str) {
-  return String(str || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
 async function loadQuestions() {
   const chapId = document.getElementById("filter-chapter").value;
   const stId = document.getElementById("filter-stage").value;
+  const qType = document.getElementById("filter-type").value;
   const kw = document.getElementById("filter-search").value.trim();
 
   const params = new URLSearchParams();
   if (chapId) params.set("chapter_id", chapId);
   if (stId) params.set("stage_id", stId);
+  if (qType) params.set("question_type", qType);
   if (kw) params.set("q_search", kw);
 
   const res = await fetch(`${API_BASE}/questions?${params.toString()}`, { headers: authHeaders() });
@@ -1099,26 +1400,32 @@ async function loadQuestions() {
   questionsCache = await res.json();
 
   const tbody = document.getElementById("questions-tbody");
-  tbody.innerHTML = questionsCache.map(q => `
-    <tr>
-      <td>${q.id}</td>
-      <td><strong>บท ${q.chapter_number ?? "-"}</strong><br><small style="color:var(--muted)">ด่าน ${q.stage_number ?? "-"}: ${escapeHtml(q.stage_title)}</small></td>
-      <td>#${q.order_index}</td>
-      <td>${escapeHtml(q.prompt)}${q.explanation ? `<br><small style="color:var(--muted)">เฉลย: ${escapeHtml(q.explanation)}</small>` : ""}</td>
-      <td>${(q.choices || []).map((c, idx) => `${idx + 1}. ${escapeHtml(c)}`).join("<br>")}</td>
-      <td><strong>${escapeHtml(q.correct_answer)}</strong></td>
-      <td>${q.points}</td>
-      <td>
-        <button class="btn-sm" onclick="editQuestionById(${q.id})">แก้ไข</button>
-        <button class="btn-danger btn-sm" onclick="deleteQuestion(${q.id})">ลบ</button>
-      </td>
-    </tr>
-  `).join("") || `<tr><td colspan="8" style="color:var(--muted);text-align:center;">ไม่พบข้อคำถามตามเงื่อนไขที่เลือก</td></tr>`;
+  tbody.innerHTML = questionsCache.map(q => {
+    const meta = TYPE_META[q.question_type] || TYPE_META.multiple_choice;
+    return `
+      <tr>
+        <td>${q.id}</td>
+        <td><strong>บท ${q.chapter_number ?? "-"}</strong><br><small style="color:var(--muted)">ด่าน ${q.stage_number ?? "-"} (#${q.order_index})</small></td>
+        <td><span class="badge ${meta.badge}">${meta.label}</span></td>
+        <td>${escapeHtml(q.prompt)}${q.explanation ? `<br><small style="color:var(--muted)">เฉลย: ${escapeHtml(q.explanation)}</small>` : ""}</td>
+        <td>${(q.choices || []).map((c, idx) => `${idx + 1}. ${escapeHtml(c)}`).join("<br>")}</td>
+        <td><strong>${escapeHtml(q.correct_answer)}</strong></td>
+        <td>${q.points}</td>
+        <td>
+          <button class="btn-sm" onclick="editQuestionById(${q.id})">แก้ไข</button>
+          <button class="btn-danger btn-sm" onclick="deleteQuestion(${q.id})">ลบ</button>
+        </td>
+      </tr>
+    `;
+  }).join("") || `<tr><td colspan="8" style="color:var(--muted);text-align:center;">ไม่พบข้อคำถามตามเงื่อนไขที่เลือก</td></tr>`;
 }
 
 function editQuestionById(id) {
   const q = questionsCache.find(item => item.id === id);
   if (!q) return;
+
+  const qt = q.question_type || "multiple_choice";
+  selectQuestionType(qt);
 
   document.getElementById("q-form-title").textContent = "แก้ไขข้อคำถาม ID: " + q.id;
   document.getElementById("q-id").value = q.id;
@@ -1129,15 +1436,30 @@ function editQuestionById(id) {
   document.getElementById("q-stage").value = q.stage_id;
   document.getElementById("q-order").value = q.order_index || 1;
   document.getElementById("q-points").value = q.points || 20;
-  document.getElementById("q-prompt").value = q.prompt || "";
 
-  const choices = q.choices || [];
-  for (let i = 1; i <= 4; i++) {
-    document.getElementById(`choice-${i}`).value = choices[i - 1] || "";
+  if (qt === "multiple_choice" || qt === "fill_blank") {
+    document.getElementById("q-prompt-choice").value = q.prompt || "";
+    const choices = q.choices || [];
+    for (let i = 1; i <= 4; i++) {
+      document.getElementById(`choice-${i}`).value = choices[i - 1] || "";
+    }
+    syncCorrectDropdown(q.correct_answer || "");
+    document.getElementById("q-explanation-choice").value = q.explanation || "";
+  } else if (qt === "word_order") {
+    document.getElementById("q-prompt-wo").value = q.prompt || "";
+    wordTiles = [...(q.choices || [])];
+    renderWordTiles();
+    document.getElementById("wo-correct-answer").value = q.correct_answer || wordTiles.join(" | ");
+    document.getElementById("q-explanation-wo").value = q.explanation || "";
+  } else if (qt === "typing") {
+    document.getElementById("q-prompt-typing").value = q.prompt || "";
+    document.getElementById("typing-main-answer").value = q.correct_answer || "";
+    const alts = (q.choices || []).filter(c => c !== q.correct_answer);
+    document.getElementById("typing-alt-answers").value = alts.join(", ");
+    document.getElementById("q-explanation-typing").value = q.explanation || "";
   }
-  document.getElementById("q-correct-manual").value = q.correct_answer || "";
-  syncCorrectDropdown(q.correct_answer || "");
-  document.getElementById("q-explanation").value = q.explanation || "";
+
+  renderLivePreview();
   document.getElementById("q-cancel-btn").classList.remove("hidden");
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
@@ -1147,14 +1469,26 @@ function resetQForm() {
   document.getElementById("q-id").value = "";
   document.getElementById("q-order").value = "1";
   document.getElementById("q-points").value = "20";
-  document.getElementById("q-prompt").value = "";
-  document.getElementById("q-correct-manual").value = "";
-  document.getElementById("q-explanation").value = "";
-  for (let i = 1; i <= 4; i++) {
-    document.getElementById(`choice-${i}`).value = "";
-  }
+
+  document.getElementById("q-prompt-choice").value = "";
+  for (let i = 1; i <= 4; i++) document.getElementById(`choice-${i}`).value = "";
   syncCorrectDropdown("");
+  document.getElementById("q-explanation-choice").value = "";
+
+  document.getElementById("q-prompt-wo").value = "";
+  document.getElementById("wo-sentence-input").value = "";
+  document.getElementById("wo-add-tile").value = "";
+  wordTiles = [];
+  renderWordTiles();
+  document.getElementById("q-explanation-wo").value = "";
+
+  document.getElementById("q-prompt-typing").value = "";
+  document.getElementById("typing-main-answer").value = "";
+  document.getElementById("typing-alt-answers").value = "";
+  document.getElementById("q-explanation-typing").value = "";
+
   document.getElementById("q-cancel-btn").classList.add("hidden");
+  renderLivePreview();
 }
 
 async function saveQuestion() {
@@ -1164,18 +1498,42 @@ async function saveQuestion() {
     return showToast("กรุณาเลือกด่านย่อยก่อนบันทึกคำถาม", true);
   }
 
-  const manualCorrect = document.getElementById("q-correct-manual").value.trim();
-  const selectCorrect = document.getElementById("q-correct-select").value.trim();
-  const correctAnswer = manualCorrect || selectCorrect;
+  const qType = document.getElementById("q-type").value;
+  let prompt = "";
+  let choices = [];
+  let correctAnswer = "";
+  let explanation = null;
+
+  if (qType === "multiple_choice" || qType === "fill_blank") {
+    prompt = document.getElementById("q-prompt-choice").value.trim();
+    choices = getChoiceInputs();
+    correctAnswer = document.getElementById("q-correct-select").value.trim();
+    explanation = document.getElementById("q-explanation-choice").value.trim() || null;
+  } else if (qType === "word_order") {
+    prompt = document.getElementById("q-prompt-wo").value.trim();
+    choices = [...wordTiles];
+    correctAnswer = document.getElementById("wo-correct-answer").value.trim() || choices.join(" | ");
+    explanation = document.getElementById("q-explanation-wo").value.trim() || null;
+  } else if (qType === "typing") {
+    prompt = document.getElementById("q-prompt-typing").value.trim();
+    correctAnswer = document.getElementById("typing-main-answer").value.trim();
+    const alts = document.getElementById("typing-alt-answers").value
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean);
+    choices = correctAnswer ? [correctAnswer, ...alts.filter(a => a !== correctAnswer)] : alts;
+    explanation = document.getElementById("q-explanation-typing").value.trim() || null;
+  }
 
   const payload = {
     stage_id: stageVal,
     order_index: parseInt(document.getElementById("q-order").value) || 1,
-    points: parseInt(document.getElementById("q-points").value) || 20,
-    prompt: document.getElementById("q-prompt").value.trim(),
-    choices: getChoiceInputs(),
+    question_type: qType,
+    prompt,
+    choices,
     correct_answer: correctAnswer,
-    explanation: document.getElementById("q-explanation").value.trim() || null,
+    explanation,
+    points: parseInt(document.getElementById("q-points").value) || 20,
   };
 
   const url = id ? `${API_BASE}/questions/${id}` : `${API_BASE}/questions`;
@@ -1183,7 +1541,7 @@ async function saveQuestion() {
   const res = await fetch(url, { method, headers: authHeaders(), body: JSON.stringify(payload) });
   const data = await res.json();
   if (res.ok) {
-    showToast(data.message || "บันทึกคำถามสำเร็จ");
+    showToast(data.message || "บันทึกคำถามลงฐานข้อมูลสำเร็จ");
     resetQForm();
     await loadQuestions();
     await loadChaptersAndStages();
